@@ -1,0 +1,25 @@
+# Local configuration and secrets: copy resources.example.toml to resources.toml
+resources.toml
+.env
+.env.*
+NOTES.local.md
+PLAN.md
+
+# Runtime data (leases, usage history, logs, backups)
+var/
+
+# Python and build artifacts
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Demo and export output
+demo-out/
+export/
+*.local.*

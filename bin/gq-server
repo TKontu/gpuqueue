@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Start/stop/status the gpuqueue broker in this checkout (port 8800, or GQ_PORT). Log: var/server.log.
+cd "$(dirname "$0")/.." || exit 1
+pid() { pgrep -f '^python3 -m gpuqueue.server' ; }
+case "${1:-status}" in
+  start)   pid >/dev/null && { echo "already running ($(pid))"; exit 0; }
+           mkdir -p var
+           setsid nohup python3 -m gpuqueue.server --port "${GQ_PORT:-8800}" >> var/server.log 2>&1 < /dev/null &
+           sleep 1; pid >/dev/null && echo "started ($(pid))" || { echo "failed, see var/server.log"; exit 1; } ;;
+  stop)    pid >/dev/null && kill $(pid) && echo stopped || echo "not running" ;;
+  restart) "$0" stop; sleep 1; "$0" start ;;
+  status)  pid >/dev/null && echo "running ($(pid))" || { echo "not running"; exit 1; } ;;
+esac

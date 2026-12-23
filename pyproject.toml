@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpuqueue"
+version = "0.1.0"
+description = "Leases, a fair queue and a dashboard for GPUs, models and CPU shared by many projects and AI agents on one machine"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["gpu", "scheduler", "queue", "llm", "agents", "llama-swap", "homelab"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: System :: Distributed Computing",
+]
+
+[project.scripts]
+gq = "gpuqueue.cli:gq"
+gq-server = "gpuqueue.server:main"
+gq-export = "gpuqueue.export:main"
+
+[tool.setuptools]
+packages = ["gpuqueue"]
+
+[tool.setuptools.package-data]
+gpuqueue = ["_assets/*"]

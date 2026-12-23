@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+"""gq: client for the shared compute lease broker. Stdlib only, runs from any project.
+
+  gq status                                   who holds what, queue, GPUs
+  gq run --claim C [--claim C] --est 2h [--note N] -- CMD...
+                                              wait for grant, heartbeat, run CMD, release
+  gq lease --claim C --est 40m [--wait]       take a lease, print its id
+  gq revise ID (--remaining 30m | --extend 15m | --at EPOCH)
+  gq release ID
+  gq model ID                                  the llama-swap model id(s) to use for a lease
+  gq show ID | gq history | gq claims
+  gq usage [--last 24h] [--csv [--step 5m]]     historical usage of GPUs, CPU, RAM
+  gq revise ID -c CLAIM...                     change claims: queued keeps its place, running may only shrink
+  gq advice [--all]                            what your jobs really used, and what to claim next time
+  gq cloud log --provider P --cost 1.23 [--units N --unit tokens --sku S --note N]
+  gq cloud summary [--days 30]
+
+Claims: gpu.3090:2  gpu.a2000#4  gpu.a2000:6GB  cpu:8  ram:64  llm=<model>  tei  infinity
+        mineru  comfyui         (see `gq claims`)
+Env: GQ_URL (default http://127.0.0.1:8800), GQ_PROJECT (default: git toplevel / cwd name).
+If the broker is unreachable, `gq run` warns and runs CMD anyway (fail open).
+"""
+import argparse
+import json
+import os
+import urllib.parse
+import resource
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+URL = os.environ.get("GQ_URL", "http://127.0.0.1:8800").rstrip("/")
+
+
+class Unreachable(Exception):
+    pass
+
+
+def call(method, path, body=None, timeout=10):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(URL + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error")
+        except Exception:  # noqa: BLE001
+            msg = str(e)
+        sys.exit(f"gq: {msg}")
+    except (urllib.error.URLError, socket.timeout, ConnectionError) as e:
+        raise Unreachable(f"broker unreachable at {URL}: {e}")
+
+
+def project_name():
+    if os.environ.get("GQ_PROJECT"):
+        return os.environ["GQ_PROJECT"]
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=3).stdout.strip()
+        if top:
+            return os.path.basename(top)
+    except Exception:  # noqa: BLE001
+        pass
+    return os.path.basename(os.getcwd())
+
+
+def repo_of(folder):
+    """Main repository of a folder (the same for all its worktrees), or None outside git."""
+    try:
+        r = subprocess.run(["git", "-C", folder, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                           capture_output=True, text=True, timeout=3)
+        d = r.stdout.strip()
+        if r.returncode == 0 and d:
+            return os.path.basename(os.path.dirname(d) if os.path.basename(d) == ".git" else d)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def agent_folder(pid):
+    """Where the agent session above this process was started: jobs often run in a temporary folder."""
+    try:
+        while pid > 1:
+            with open(f"/proc/{pid}/stat") as f:
+                comm, rest = f.read().split("(", 1)[1].rsplit(")", 1)
+            if comm in ("claude", "codex"):
+                return os.readlink(f"/proc/{pid}/cwd")
+            pid = int(rest.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def repo_name(cwd=None, pid=None):
+    """The main repository: decides priority level and turns in the queue."""
+    up = agent_folder(pid or os.getpid())
+    return repo_of(cwd or os.getcwd()) or (repo_of(up) if up else None)
+
+
+def job_name(cmd):
+    """The module or script a command runs, to compare runs of the same job. Never the arguments."""
+    words = [w for part in cmd for w in (part.split() if " " in part else [part])]
+    for i, w in enumerate(words[:-1]):
+        if w == "-m" and i and "python" in os.path.basename(words[i - 1]):
+            return words[i + 1][:80]
+    for w in words:
+        w = w.strip("\"';()")
+        if re.fullmatch(r"[\w./+-]+\.(py|sh|js|ts|jl|R)", w):
+            return os.path.basename(w)[:80]
+    skip = {"env", "bash", "sh", "timeout", "nice", "ionice", "taskset", "exec", "time", "uv", "run", "python", "python3", "stdbuf"}
+    for w in cmd:
+        b = os.path.basename(w)
+        if re.fullmatch(r"[A-Za-z][\w.+-]*", b) and b not in skip and "=" not in w and not w.startswith("-"):
+            return b[:80]
+    return "shell"
+
+
+class Meter:
+    """CPU, RAM and GPU memory of a process and everything it starts."""
+
+    def __init__(self, pid, devices):
+        self.pid, self.devices, self.t0 = pid, devices, time.time()
+        self.cpu_peak = self.ram = 0.0
+        self.gpu, self.last, self.n = None, None, 0
+        self.tick = os.sysconf("SC_CLK_TCK")
+
+    def tree(self):
+        """{pid: (cpu ticks incl. finished children, start time, rss bytes)}"""
+        stat, kids = {}, {}
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open(f"/proc/{d}/stat") as f:
+                        v = f.read().rsplit(")", 1)[1].split()
+                except OSError:
+                    continue
+                stat[int(d)] = (sum(int(x) for x in v[11:15]), v[19], int(v[21]) * os.sysconf("SC_PAGE_SIZE"))
+                kids.setdefault(int(v[1]), []).append(int(d))
+        out, todo = {}, [self.pid]
+        while todo:
+            p = todo.pop()
+            if p in stat:
+                out[p] = stat[p]
+                todo += kids.get(p, [])
+        return out
+
+    def sample(self):
+        now, t = time.time(), self.tree()
+        self.ram = max(self.ram, sum(x[2] for x in t.values()) / 2**30)
+        if self.last and now - self.last[0] >= 5:
+            old = self.last[1]
+            used = sum(x[0] - (old[p][0] if p in old and old[p][1] == x[1] else 0) for p, x in t.items())
+            # a child that ended moved its time to its parent: take that part out again
+            gone = sum(x[0] for p, x in old.items() if p not in t)
+            self.cpu_peak = max(self.cpu_peak, (used - gone) / self.tick / (now - self.last[0]))
+        self.last = (now, t)
+        if self.devices and self.n % 3 == 0:
+            try:
+                out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                                     capture_output=True, text=True, timeout=10).stdout
+                mine = [float(m) for p, m in (x.split(",") for x in out.strip().splitlines()) if int(p) in t]
+                if mine:
+                    self.gpu = max(self.gpu or 0, sum(mine) / 1024 / len(self.devices))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        self.n += 1
+
+    def run(self, stop):
+        while not stop.wait(5 if self.n < 3 else 10):
+            try:
+                self.sample()
+            except Exception:  # noqa: BLE001  measuring must never disturb the job
+                pass
+
+    def result(self):
+        u = resource.getrusage(resource.RUSAGE_CHILDREN)
+        avg = (u.ru_utime + u.ru_stime) / max(1.0, time.time() - self.t0)
+        return {"cpu_avg": avg, "cpu_peak": max(avg, self.cpu_peak), "ram_peak_gb": self.ram or None, "gpu_gb": self.gpu}
+
+
+def holder(note):
+    return {"project": project_name(), "repo": os.environ.get("GQ_REPO") or repo_name(), "agent": os.environ.get("GQ_AGENT") or os.environ.get("CLAUDE_AGENT_NAME") or os.environ.get("USER"),
+            "pane": os.environ.get("HERDR_PANE_ID") or os.environ.get("HERDR_PANE"), "host": socket.gethostname(),
+            "pid": os.getpid(), "cwd": os.getcwd(), "note": note or ""}
+
+
+def fmt_t(epoch):
+    if not epoch or epoch == float("inf"):
+        return "?"
+    return time.strftime("%H:%M", time.localtime(epoch))
+
+
+def fmt_dur(s):
+    s = int(s)
+    neg = s < 0
+    s = abs(s)
+    out = f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m"
+    return ("-" if neg else "") + out
+
+
+def print_lease(l, now=None):
+    now = now or time.time()
+    h = l["holder"]
+    who = f"{h.get('project')}/{h.get('agent') or '?'}"
+    claims = " ".join(c if c == r else f"{c}->{r.split('=')[-1]}" for c, r in zip(l["claims"], l.get("resolved") or l["claims"]))
+    if l["state"] == "granted":
+        left = l["est_end"] - now
+        flag = " OVERDUE" if l.get("overdue") else ""
+        if l.get("finish_by"):
+            flag += f", went ahead of a waiting job: finish by {fmt_t(l['finish_by'])}"
+        if l.get("blocking"):
+            flag += f", HOLDS UP {', '.join(l['blocking'])}"
+        timing = f"until {fmt_t(l['est_end'])} ({fmt_dur(left)} left){flag}"
+    elif l["state"] == "queued":
+        timing = f"#{l.get('queue_pos', '?')} in queue, predicted start {fmt_t(l.get('predicted_start'))}, needs {fmt_dur(l['duration'])}"
+    else:
+        timing = f"{l['state']} {fmt_t(l.get('ended_at'))} {l.get('end_reason') or ''}"
+    print(f"  {l['id']}  {l['state']:<8} {who:<32} {claims:<28} {timing}")
+    if h.get("note"):
+        print(f"{'':14}note: {h['note']}")
+
+
+def fmt_load(t):
+    """'~40 s to load (slowest 70 s, 5 loads)'"""
+    if t.get("typical_s") is None:
+        return "load time not measured yet"
+    s = f"~{t['typical_s']:.0f} s to load"
+    return s + (" (entered by hand)" if t["source"] == "manual" else f" (slowest {t['slowest_s']:.0f} s, {t['n']} load{'s' * (t['n'] > 1)})")
+
+
+def late_text(l):
+    """Warning for a lease that runs past its estimate or its finish-by time, else ''."""
+    if not l.get("late"):
+        return ""
+    why = f"should have finished by {fmt_t(l['finish_by'])}" if l.get("finish_by") and l["est_end"] > l["finish_by"] else "is past its estimate"
+    who = f" and is holding up {', '.join(l['blocking'])}" if l.get("blocking") else ""
+    return f"gq: WARNING lease {l['id']} {why}{who}. Finish or release it, or give an honest new estimate: gq revise {l['id']} --remaining <time>"
+
+
+def print_record(l):
+    r = l.get("estimate_record")
+    if r and r["median"] < 0.5:
+        print(f"gq: your last {r['n']} {r['kind']} jobs typically used {100 * r['median']:.0f}% of their estimate"
+              f" ({r['over']} ran over). A tighter estimate can start you sooner.", file=sys.stderr)
+
+
+def print_loads(l):
+    if l["state"] != "granted":
+        return
+    for m in l.get("model_loads") or []:
+        if not m["loaded"]:
+            print(f"gq: {m['model']} is not loaded, {fmt_load(m)}. Allow for it in client timeouts and your estimate.", file=sys.stderr)
+
+
+def cmd_advice(a):
+    repo = None if a.all else a.repo or repo_name()
+    if not a.all and not repo:
+        sys.exit("gq advice: not in a git repository; use --repo NAME or --all")
+    rows = call("GET", "/advice?" + urllib.parse.urlencode({"days": a.days, **({"repo": repo} if repo else {})}))
+    if not rows:
+        print(f"gq: no measured runs for {repo or 'any project'} yet. gq run measures every job that takes 20 s or longer.")
+    for r in rows:
+        used = [f"GPU {r['gpu_gb']:.1f}/{r['gb_claim']:.0f} GB"] if r["gpu_gb"] is not None else []
+        used += [f"card load {r['gpu_util']:.0f}%"] if r["gpu_util"] is not None else []
+        used += [f"CPU avg {r['cpu_avg']:.1f} peak {r['cpu_peak']:.1f} of {r['cpu_claim']:.0f}"] if r["cpu_avg"] is not None else []
+        used += [f"time {100 * r['est_used']:.0f}% of estimate"]
+        print(f"{r['repo']}: {r['job']}  ({r['runs']} runs, {r['hours']:.1f} h, last claim: {r['claims']})")
+        print(f"    used: {', '.join(used)}")
+        print(f"    try:  {r['advice'] or 'nothing to change' if r['runs'] >= 3 else 'needs 3 successful runs first'}")
+
+
+def print_maintenance(m):
+    if m:
+        left = f"{len(m['running'])} still running ({', '.join(m['running'])})" if m["running"] else "none running: safe to restart llama-swap"
+        print(f"MAINTENANCE since {fmt_t(m['since'])}{': ' + m['reason'] if m['reason'] else ''}. New llama-swap jobs wait ({m['held']} held); {left}")
+
+
+def cmd_maintenance(a):
+    if a.what != "status":
+        call("POST", "/maintenance", {"on": a.what == "on", "reason": a.reason})
+    m = call("GET", "/state").get("maintenance")
+    print_maintenance(m)
+    if not m:
+        print("gq: maintenance is off")
+
+
+def cmd_status(a):
+    st = call("GET", "/state")
+    print("GPUs:")
+    for g in st.get("gpus", []):
+        if "error" in g:
+            print("  ", g["error"])
+            continue
+        print(f"  {g['index']}  {g['name']:<26} {g['mem_used'] / 1024:5.1f}/{g['mem_total'] / 1024:.0f} GB  util {g['util']:3d}%"
+              + (f"  core {g['temp']:.0f}°C" if g.get("temp") is not None else "")
+              + (f"  hotspot {g['junction_temp']}°C" if g.get("junction_temp") is not None else "")
+              + (f"  VRAM {g['mem_temp']:.0f}°C" if g.get("mem_temp") is not None else ""))
+    for p in st["resources"]["pools"].values():
+        for d, why in p.get("paused", {}).items():
+            print(f"  ! GPU {d} is PAUSED, no new leases: {why}")
+    print_maintenance(st.get("maintenance"))
+    ls = st["leases"]
+    sw = st.get("llamaswap") or {}
+    if sw.get("ok"):
+        print("llama-swap models:" if sw["models"] else "llama-swap models: none loaded")
+        for m in sw["models"]:
+            if m["requests"]:
+                use = f"{m['requests']} request(s) running, oldest {m['oldest_s']}s"
+            elif m["requests"] is None:
+                use = "request count unavailable"
+            else:
+                use = "idle" + (f", last request {fmt_dur(m['idle_s'])} ago" if m["idle_s"] is not None else "")
+            print(f"  GPU {','.join(map(str, m['devices'])):<4} {m['model']:<28} {m['state']:<9} {use}"
+                  + (f", {fmt_load(st['load_times'].get(m['model'], {}))}" if m["state"] == "starting" and "load_times" in st else ""))
+        for w in sw["warnings"]:
+            print(f"  ! {w}")
+    elif sw:
+        print(f"llama-swap: {sw['error']}")
+    print(f"Leases ({len(ls)} active):" if ls else "Leases: none active")
+    for l in ls:
+        print_lease(l, st["now"])
+
+
+def print_hint(l):
+    h = l.get("hint")
+    if h and h["start"] < (l.get("predicted_start") or float("inf")) - 60:
+        when = "now" if h["start"] - time.time() < 60 else f"at about {fmt_t(h['start'])} instead of {fmt_t(l.get('predicted_start'))}"
+        print(f"gq: this job could start {when} with {' '.join('-c ' + c for c in h['claims'])}, judging by its last {h['runs']} runs:"
+              f" {h['text']}. Your call: keep the claim if the work needs it.", file=sys.stderr)
+
+
+def create(a, heartbeat):
+    h = holder(a.note)
+    cmd = getattr(a, "cmd", None)
+    if cmd:
+        h["job"] = job_name(cmd[1:] if cmd[0] == "--" else cmd)
+    l = call("POST", "/leases", {"holder": h, "claims": a.claim, "est": a.est,
+                                 "priority": a.priority, "heartbeat": heartbeat})
+    if l["state"] == "queued":
+        print_record(l)
+        print_hint(l)
+    return l
+
+
+def wait_grant(l, quiet=False):
+    last = down = None
+    while l["state"] == "queued":
+        msg = f"gq: queued {l['id']} (#{l.get('queue_pos', '?')}, predicted start {fmt_t(l.get('predicted_start'))})"
+        if msg != last and not quiet:
+            print(msg, file=sys.stderr, flush=True)
+            last = msg
+        try:
+            l = call("GET", f"/leases/{l['id']}/wait?timeout=60", timeout=90)
+            down = None
+        except Unreachable:
+            # The queue entry survives a broker restart: keep waiting, don't barge onto a busy card.
+            down = down or time.time()
+            if time.time() - down > 600:
+                raise
+            time.sleep(3)
+    if l["state"] != "granted":
+        sys.exit(f"gq: lease {l['id']} ended while queued ({l['state']})")
+    return l
+
+
+def devices_of(l):
+    return sorted({c["dev"] for c in (l.get("granted_claims") or []) if c.get("t") in ("excl", "vram")})
+
+
+PASS_DIR = os.path.join(os.path.expanduser("~"), ".cache", "gq")
+
+
+def save_pass(l):
+    if l.get("pass"):
+        os.makedirs(PASS_DIR, mode=0o700, exist_ok=True)
+        for f in os.listdir(PASS_DIR):              # passes of old leases are worthless
+            if time.time() - os.path.getmtime(os.path.join(PASS_DIR, f)) > 14 * 86400:
+                os.unlink(os.path.join(PASS_DIR, f))
+        with open(os.open(os.path.join(PASS_DIR, l["id"]), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(l["pass"])
+
+
+def cmd_pass(a):
+    try:
+        with open(os.path.join(PASS_DIR, os.path.basename(a.id))) as f:
+            print(f.read())
+    except OSError:
+        sys.exit(f"gq: no pass stored here for {a.id}")
+
+
+def cmd_lease(a):
+    l = create(a, heartbeat=False)
+    save_pass(l)
+    if a.wait:
+        l = wait_grant(l)
+    print(l["id"])
+    print(f"gq: {l['state']}" + (f" until {fmt_t(l['est_end'])}; devices {devices_of(l)}" if l["state"] == "granted" else
+                                 f"; predicted start {fmt_t(l.get('predicted_start'))}") +
+          f". Revise with `gq revise {l['id']} --remaining …`, release with `gq release {l['id']}`.", file=sys.stderr)
+    if l.get("models"):
+        print(f"gq: use model {', '.join(l['models'])} (also: gq model {l['id']})", file=sys.stderr)
+    print_loads(l)
+
+
+def cmd_run(a):
+    if not a.cmd:
+        sys.exit("gq run: give a command after --")
+    cmd = a.cmd[1:] if a.cmd[0] == "--" else a.cmd
+    try:
+        l = create(a, heartbeat=True)
+        secret = l.get("pass")
+        l = wait_grant(l)
+    except Unreachable as e:
+        print(f"gq: WARNING {e}. Running WITHOUT a lease; tell the user.", file=sys.stderr)
+        sys.exit(subprocess.call(cmd))
+    lid = l["id"]
+    env = dict(os.environ, GQ_LEASE=lid)
+    env.pop("GQ_PASS", None)          # never an outer lease's
+    if secret:
+        env["GQ_PASS"] = secret
+    env.pop("GQ_MODEL", None)
+    env.pop("GQ_MODELS", None)
+    models = l.get("models") or []
+    if models:
+        env["GQ_MODELS"] = ",".join(models)       # in the order of the llm claims
+    if len(models) == 1:
+        env["GQ_MODEL"] = models[0]               # unset for several, so a job can't use the wrong one unnoticed
+    devs = devices_of(l)
+    if devs and not a.no_cuda_env:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, devs))
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"   # match nvidia-smi indices
+    print(f"gq: granted {lid} until {fmt_t(l['est_end'])}" + (f", CUDA_VISIBLE_DEVICES={env['CUDA_VISIBLE_DEVICES']}" if "CUDA_VISIBLE_DEVICES" in env and devs else ""),
+          file=sys.stderr, flush=True)
+    if models:
+        print("gq: use model " + (f"{models[0]} ($GQ_MODEL)" if len(models) == 1 else f"ids {', '.join(models)} ($GQ_MODELS, in claim order)"), file=sys.stderr, flush=True)
+    print_loads(l)
+    stop = threading.Event()
+
+    def beat():
+        told = ""
+        while not stop.wait(60):
+            try:
+                msg = late_text(call("POST", f"/leases/{lid}/heartbeat"))
+                if msg and msg != told:
+                    print(msg, file=sys.stderr, flush=True)
+                told = msg
+            except (Unreachable, SystemExit):
+                pass
+    threading.Thread(target=beat, daemon=True).start()
+    p = subprocess.Popen(cmd, env=env)
+    meter = Meter(p.pid, devs)
+    threading.Thread(target=meter.run, args=(stop,), daemon=True).start()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda s, f: p.send_signal(s))
+    rc = p.wait()
+    stop.set()
+    if time.time() - meter.t0 >= 20:         # too short to say anything
+        try:
+            for line in call("POST", f"/leases/{lid}/usage", {"job": job_name(cmd), "ok": rc == 0, **meter.result()})["report"]:
+                print(f"gq: {line}", file=sys.stderr)
+        except (Unreachable, SystemExit, KeyError, OSError, ValueError):
+            pass                             # feedback only: never change the job's outcome
+    try:
+        call("DELETE", f"/leases/{lid}?reason=exit+{rc}")
+    except Unreachable as e:
+        print(f"gq: could not release {lid}: {e}", file=sys.stderr)
+    sys.exit(rc)
+
+
+def cmd_revise(a):
+    if a.claim:
+        l = call("PATCH", f"/leases/{a.id}", {"claims": a.claim})
+        print(f"gq: {a.id} now claims {' '.join(a.claim)}")
+        if not (a.remaining or a.extend or a.at):
+            return
+    if a.remaining:
+        b = {"est_remaining": a.remaining}
+    elif a.extend:
+        b = {"extend": a.extend}
+    elif a.at:
+        b = {"est_end": float(a.at)}
+    else:
+        sys.exit("gq revise: give --remaining, --extend or --at")
+    l = call("PATCH", f"/leases/{a.id}", b)
+    print(f"gq: {a.id} now until {fmt_t(l['est_end'])}" if l["est_end"] else f"gq: {a.id} revised (queued, needs {fmt_dur(l['duration'])})")
+    if late_text(l):
+        print(late_text(l), file=sys.stderr)
+
+
+def cmd_release(a):
+    l = call("DELETE", f"/leases/{a.id}")
+    print(f"gq: {a.id} {l['state']}")
+
+
+def cmd_model(a):
+    l = call("GET", f"/leases/{a.id}")
+    if l["state"] != "granted":
+        sys.exit(f"gq: {a.id} is {l['state']}, no model assigned")
+    print("\n".join(l["models"]))
+
+
+def cmd_show(a):
+    print(json.dumps(call("GET", f"/leases/{a.id}"), indent=2))
+
+
+def cmd_history(a):
+    for l in call("GET", f"/history?limit={a.limit}"):
+        print_lease(l)
+
+
+def cmd_claims(a):
+    st = call("GET", "/state")
+    r = st["resources"]
+    print("Device pools (whole devices: <pool>:<n> or <pool>#<dev>; VRAM share: <pool>:<n>GB or <pool>#<dev>:<n>GB):")
+    for k, p in r["pools"].items():
+        if p["kind"] == "device":
+            print(f"  {k:<12} devices {p['devices']}, {p['vram_gb']} GB each")
+            for d, why in p.get("paused", {}).items():
+                print(f"    PAUSED: GPU {d}, no new leases: {why}")
+    print("Counted (<name>:<n>):")
+    for k, p in r["pools"].items():
+        if p["kind"] == "counted":
+            print(f"  {k:<12} capacity {p['capacity']}")
+    print("Services:")
+    for k, s in r["services"].items():
+        form = f"{k}=<model>" if s.get("keyed") else f"{k}[:slots]  (capacity {s.get('capacity', 1)})"
+        print(f"  {form:<34} on devices {s.get('devices', [])}")
+        if s.get("key_devices"):
+            who = "llama-swap" if s.get("placement") == "llamaswap" else "gq"
+            print(f"    {k}=<plain name>: {who} picks the card; use the id in $GQ_MODEL (gq run) or from `gq model <id>`")
+            print("    NOTE: c0/c2 are llama-swap card names, not GPU numbers: c0 = GPU 1, c2 = GPU 0")
+        for prefix, devs in s.get("key_devices", {}).items():
+            print(f"    {k}={prefix + '<model>':<28} only device {devs}")
+    if st.get("load_times"):
+        print("Model load times:")
+        for m, t in sorted(st["load_times"].items()):
+            print(f"  {m:<34} {fmt_load(t)}" + (f", last {t['last_s']:.0f} s on {time.strftime('%Y-%m-%d', time.localtime(t['last_at']))}" if t["last_at"] else ""))
+
+
+def cmd_usage(a):
+    if a.csv:
+        with urllib.request.urlopen(f"{URL}/usage?last={a.last}&step={a.step}&format=csv", timeout=60) as r:
+            sys.stdout.write(r.read().decode())
+        return
+    rows = call("GET", f"/usage/summary?last={a.last}")
+    print(f"Usage, last {a.last} (full = share of logged time at 95% or more):")
+    for r in rows:
+        mem = f"  peak mem {r['mem_max_gb']:.1f}/{r['mem_total_gb']:.0f} GB" if r["mem_max_gb"] is not None else ""
+        temps = [f"{k} {r[c]:.0f}" for k, c in (("core", "temp_max"), ("hotspot", "hotspot_max"), ("VRAM", "vram_temp_max")) if r[c] is not None]
+        print(f"  {r['resource']:<5} avg {r['util_avg']:3.0f}%  full {r['full_pct']:3.0f}%{mem}"
+              + (f"  peak °C: {', '.join(temps)}" if temps else "") + f"  ({fmt_dur(r['minutes'] * 60)} logged)")
+
+
+def cmd_cloud(a):
+    if a.cloud_cmd == "log":
+        call("POST", "/usage/cloud", {"project": project_name(), "provider": a.provider, "sku": a.sku, "units": a.units,
+                                      "unit": a.unit, "cost": a.cost, "currency": a.currency, "note": a.note})
+        print("gq: logged")
+    else:
+        for r in call("GET", f"/usage/cloud?since={time.time() - a.days * 86400}"):
+            print(f"  {r['project']:<24} {r['provider']:<14} {r['cost'] or 0:10.2f} {r['currency']}  ({r['n']} entries)")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="gq", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd_name", required=True)
+    sp.add_parser("status").set_defaults(f=cmd_status)
+    sp.add_parser("claims").set_defaults(f=cmd_claims)
+    for name, f in (("lease", cmd_lease), ("run", cmd_run)):
+        p = sp.add_parser(name)
+        p.add_argument("--claim", "-c", action="append", required=True)
+        p.add_argument("--est", "-e", required=True, help="estimated duration: 30m, 2h, 1h30m")
+        p.add_argument("--note", "-n", default="")
+        p.add_argument("--priority", "-p", type=int, default=0)
+        if name == "lease":
+            p.add_argument("--wait", "-w", action="store_true")
+        else:
+            p.add_argument("--no-cuda-env", action="store_true")
+            p.add_argument("cmd", nargs=argparse.REMAINDER)
+        p.set_defaults(f=f)
+    p = sp.add_parser("revise")
+    p.add_argument("id")
+    p.add_argument("--remaining")
+    p.add_argument("--extend")
+    p.add_argument("--at")
+    p.add_argument("-c", "--claim", action="append", help="new claims, all of them (repeat); queued: keeps its place; running: only smaller")
+    p.set_defaults(f=cmd_revise)
+    for name, f in (("release", cmd_release), ("show", cmd_show), ("model", cmd_model), ("pass", cmd_pass)):
+        p = sp.add_parser(name)
+        p.add_argument("id")
+        p.set_defaults(f=f)
+    p = sp.add_parser("history")
+    p.add_argument("--limit", type=int, default=30)
+    p.set_defaults(f=cmd_history)
+    p = sp.add_parser("usage", help="historical GPU/CPU/RAM usage")
+    p.add_argument("--last", default="24h", help="30m, 24h, 7d")
+    p.add_argument("--csv", action="store_true")
+    p.add_argument("--step", default="1m", help="CSV interval, 1m or more")
+    p.set_defaults(f=cmd_usage)
+    p = sp.add_parser("advice", help="what this project's jobs really used, and what to claim next time")
+    p.add_argument("--repo")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--days", type=float, default=14)
+    p.set_defaults(f=cmd_advice)
+    p = sp.add_parser("maintenance", help="hold new llama-swap jobs so it can be restarted; only when the user asks")
+    p.add_argument("what", choices=["on", "off", "status"])
+    p.add_argument("--reason", default="")
+    p.set_defaults(f=cmd_maintenance)
+    p = sp.add_parser("cloud")
+    csp = p.add_subparsers(dest="cloud_cmd", required=True)
+    lp = csp.add_parser("log")
+    lp.add_argument("--provider", required=True)
+    lp.add_argument("--cost", type=float)
+    lp.add_argument("--units", type=float)
+    lp.add_argument("--unit")
+    lp.add_argument("--sku")
+    lp.add_argument("--currency", default="USD")
+    lp.add_argument("--note")
+    sm = csp.add_parser("summary")
+    sm.add_argument("--days", type=float, default=30)
+    p.set_defaults(f=cmd_cloud)
+    a = ap.parse_args()
+    try:
+        a.f(a)
+    except Unreachable as e:
+        sys.exit(f"gq: {e}")
+
+
+if __name__ == "__main__":
+    main()

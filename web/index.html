@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>gpuqueue</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#fafaf9; --fg:#1c1917; --mut:#78716c; --line:#e7e5e4; --card:#fff;
+          --ok:#15803d; --warn:#b45309; --bad:#b91c1c; --acc:#1d4ed8; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0c0a09; --fg:#e7e5e4; --mut:#a8a29e; --line:#292524; --card:#1c1917;
+          --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; --acc:#60a5fa; } }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width:1100px; margin:0 auto; padding:24px; }
+  h1 { font-size:20px; margin:0 0 4px; } h2 { font-size:15px; margin:28px 0 10px; }
+  .mut { color:var(--mut); }
+  .gpus { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:10px; }
+  .gpu { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .gpu b { font-variant-numeric:tabular-nums; }
+  .bar { height:6px; background:var(--line); border-radius:3px; margin:6px 0; overflow:hidden; }
+  .bar i { display:block; height:100%; background:var(--acc); }
+  .tag { display:inline-block; font-size:12px; padding:1px 6px; border-radius:4px; border:1px solid var(--line); margin:2px 2px 0 0; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:8px; }
+  th, td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-weight:600; font-size:12px; color:var(--mut); }
+  td.num { font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .hot { color:var(--warn); font-weight:600; } .crit { color:var(--bad); font-weight:600; }
+  .granted { color:var(--ok); } .queued { color:var(--warn); } .overdue { color:var(--bad); font-weight:600; }
+  code { font-size:12px; }
+  .filters { display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+  select { font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:6px; padding:4px 8px; }
+  a { color:var(--acc); }
+  input[type=search] { font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:6px; padding:4px 8px; min-width:220px; }
+  button { font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:6px; padding:4px 10px; cursor:pointer; }
+  .seg { display:flex; gap:4px; } .seg button[aria-pressed=true] { border-color:var(--acc); color:var(--acc); font-weight:600; }
+  #more { margin-top:8px; }
+  #charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:10px; margin-bottom:10px; }
+  .ch { position:relative; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .ch svg { display:block; width:100%; height:110px; touch-action:pan-y; } .ch svg:focus-visible { outline:2px solid var(--acc); }
+  .ch text { font-size:11px; fill:var(--mut); }
+  .tip { position:absolute; top:30px; pointer-events:none; background:var(--card); border:1px solid var(--line); border-radius:6px;
+         padding:4px 8px; font-size:12px; white-space:pre; box-shadow:0 2px 8px #0003; }
+  .scroll { overflow-x:auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>gpuqueue</h1>
+  <div class="mut">Shared compute leases. Advisory, but every agent must use <code>gq</code>. Updated <span id="upd">…</span></div>
+  <h2>GPUs</h2>
+  <div class="gpus" id="gpus"></div>
+  <div id="swap" style="margin-top:10px"></div>
+  <h2>Jobs</h2>
+  <div class="filters">
+    <div class="seg" id="seg" role="group" aria-label="Filter by state"></div>
+    <input id="find" type="search" placeholder="Project, resource or note" aria-label="Search jobs">
+  </div>
+  <div id="leases" class="scroll"></div>
+  <h2>Usage history</h2>
+  <div class="filters">
+    <label>Range <select id="range"><option value="1h">Last hour</option><option value="6h">Last 6 hours</option>
+      <option value="24h" selected>Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select></label>
+    <label>Show <select id="measure"><option value="util">Usage %</option><option value="full">Time at full load %</option>
+      <option value="mem">Memory %</option><option value="temp">Hottest sensor °C</option></select></label>
+    <a id="csv" download="usage.csv">Download CSV</a>
+  </div>
+  <div id="charts"></div>
+  <div id="usum" class="scroll"></div>
+  <h2>Booked and used, last 14 days</h2>
+  <div id="adv" class="scroll"></div>
+  <h2>Model load times</h2>
+  <div id="loads" class="scroll"></div>
+  <h2>Cloud spend, last 30 days</h2>
+  <div id="cloud"></div>
+</main>
+<script>
+// Static snapshot (gq export-demo): answer the API calls from exported files, at the snapshot's time.
+if (window.GQ_STATIC) {
+  const S = window.GQ_STATIC, real = window.fetch.bind(window);
+  Date.now = () => S.now * 1000;
+  window.fetch = u => {
+    const url = new URL(u, location.href), p = url.pathname.replace(/^.*?\/(state|history|advice|usage)/, "/$1"), q = url.searchParams;
+    const file = p === "/usage" ? `usage-${q.get("last")}.json` : p === "/usage/summary" ? `summary-${q.get("last")}.json`
+      : p === "/usage/cloud" ? "cloud.json" : p.slice(1).split("/")[0] + ".json";
+    return real(S.base + file);
+  };
+}
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const hm = t => { if (!t || !isFinite(t)) return "?"; const d = new Date(t*1000), o = {hour:"2-digit", minute:"2-digit"};
+  return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString([], o) : d.toLocaleString([], {month:"short", day:"numeric", ...o}); };
+const tempCls = (t, hot = 80, crit = 88) => t == null ? "" : t >= crit ? "crit" : t >= hot ? "hot" : "";
+const dur = s => { s = Math.round(s); const n = s < 0; s = Math.abs(s);
+  return (n ? "−" : "") + (s >= 3600 ? `${Math.floor(s/3600)}h${String(Math.floor(s%3600/60)).padStart(2,"0")}m` : `${Math.floor(s/60)}m`); };
+
+function leaseRows(ls, now, empty = "None") {
+  if (!ls.length) return `<div class="mut">${empty}</div>`;
+  return `<table><tr><th>State</th><th>Who</th><th>Claims</th><th>Timing</th><th>Note</th></tr>` + ls.map(l => {
+    const h = l.holder || {};
+    let st = `<span class="${l.state}">${l.state}</span>`, timing;
+    if (l.state === "granted") {
+      timing = `until ${hm(l.est_end)} (${dur(l.est_end - now)} left)`;
+      if (l.overdue) st = `<span class="overdue">overdue</span>`;
+      if (l.finish_by) timing += `<div class="mut">went ahead of a waiting job, finish by ${hm(l.finish_by)}</div>`;
+      if ((l.blocking||[]).length) timing += `<div class="crit">holds up ${esc(l.blocking.join(", "))}</div>`;
+      if (l.revisions) timing += ` · revised ${l.revisions}×`;
+    } else if (l.state === "queued") {
+      timing = `#${l.queue_pos} · waiting ${dur(now - l.created)} · starts ~${hm(l.predicted_start)} · needs ${dur(l.duration)}`;
+    } else timing = `${hm(l.ended_at)} ${esc(l.end_reason || "")}`;
+    const waited = (l.granted_at || l.ended_at || now) - l.created;
+    if (l.state !== "queued" && waited >= 60) timing += `<div class="mut">queued for ${dur(waited)}</div>`;
+    const devs = (l.granted_claims || []).filter(c => "dev" in c).map(c => c.dev);
+    return `<tr><td>${st}</td><td>${esc(h.project)}<div class="mut">${esc(h.agent || "")}${h.pane ? " · pane " + esc(h.pane) : ""}</div></td>
+      <td>${l.claims.map(c => `<span class="tag">${esc(c)}</span>`).join("")}${devs.length ? `<div class="mut">GPU ${devs.join(", ")}</div>` : ""}${(l.models||[]).filter(m => !l.claims.includes("llm=" + m)).map(m => `<div class="mut">→ ${esc(m)}</div>`).join("")}</td>
+      <td class="num">${timing}</td><td>${esc(h.note)}</td></tr>`;
+  }).join("") + `</table>`;
+}
+
+// ---- jobs: one list, queued then running then past
+const PAST = 500, PAGE = 25;
+const jobs = {active: [], past: [], pastAt: 0, now: 0, show: "all", n: PAGE};
+const EMPTY = {all: "No jobs", queued: "Queue is empty: no job is waiting for resources", running: "Nothing is running", past: "No past jobs"};
+function showJobs() {
+  const q = $("find").value.trim().toLowerCase();
+  const hit = l => !q || [l.holder.project, l.holder.note, l.id, ...l.claims, ...(l.resolved||[])].join(" ").toLowerCase().includes(q);
+  const set = {queued: jobs.active.filter(l => l.state === "queued" && hit(l)).sort((a, b) => a.queue_pos - b.queue_pos),
+               running: jobs.active.filter(l => l.state === "granted" && hit(l)), past: jobs.past.filter(hit)};
+  set.all = [...set.queued, ...set.running, ...set.past];
+  for (const b of $("seg").children) {
+    const k = b.dataset.k;
+    b.textContent = b.dataset.label + (k === "queued" || k === "running" ? ` ${set[k].length}` : "");
+    b.setAttribute("aria-pressed", k === jobs.show);
+  }
+  const ls = set[jobs.show];
+  $("leases").innerHTML = (jobs.show === "all" && !set.queued.length && !q ? `<div class="mut" style="margin-bottom:8px">${EMPTY.queued}</div>` : "")
+    + leaseRows(ls.slice(0, jobs.n), jobs.now, q ? "No matching jobs" : EMPTY[jobs.show])
+    + (ls.length > jobs.n ? `<button id="more">Show more</button>`
+       : jobs.past.length === PAST && (jobs.show === "all" || jobs.show === "past") ? `<div class="mut">Covers the latest ${PAST} past jobs</div>` : "");
+  if ($("more")) $("more").onclick = () => { jobs.n += 50; showJobs(); };
+}
+for (const [k, label] of [["all", "All"], ["queued", "Queued"], ["running", "Running"], ["past", "Past"]]) {
+  const b = document.createElement("button"); b.dataset.k = k; b.dataset.label = b.textContent = label;
+  b.onclick = () => { jobs.show = k; jobs.n = PAGE; showJobs(); };
+  $("seg").append(b);
+}
+$("find").oninput = () => { jobs.n = PAGE; showJobs(); };
+
+async function tick() {
+  try {
+    const st = await (await fetch("/state")).json();
+    const now = st.now;
+    for (const g of st.gpus) if (!g.error) {
+      const id = "gpu" + g.index;
+      if (!RES.includes(id)) { RES.push(id); RES.sort((a, b) => a.slice(3) - b.slice(3)); clearTimeout(rz); rz = setTimeout(usage, 50); }
+      NAMES[id] = `GPU ${g.index} · ${g.name.replace("NVIDIA ", "").replace("GeForce ", "")}`;
+    }
+    const byDev = {};
+    for (const l of st.leases) for (const c of (l.granted_claims || [])) if ("dev" in c)
+      (byDev[c.dev] ||= []).push(`${l.holder.project}${c.t === "vram" ? " " + c.gb + "GB" : ""}`);
+    const svcDev = {}, lt = st.load_times || {};
+    const paused = Object.assign({}, ...Object.values(st.resources.pools).map(p => p.paused || {}));
+    for (const [k, s] of Object.entries(st.resources.services)) for (const d of s.devices || []) (svcDev[d] ||= []).push(k);
+    const sw = st.llamaswap || {models: [], warnings: []}, modDev = {};
+    for (const m of sw.models) for (const d of m.devices) (modDev[d] ||= []).push(m);
+    const use = m => m.requests ? `<span class="granted">${m.requests} request${m.requests > 1 ? "s" : ""} running</span>`
+      : m.requests == null ? "requests unknown" : "idle" + (m.idle_s != null ? ` ${dur(m.idle_s)}` : "");
+    const mt = st.maintenance;
+    $("swap").innerHTML = (mt ? `<div class="hot">Maintenance${mt.reason ? ": " + esc(mt.reason) : ""}. New llama-swap jobs wait (${mt.held}); ${mt.running.length ? mt.running.length + " still running" : "none running, safe to restart llama-swap"}</div>` : "") + (sw.error ? `<div class="mut">llama-swap: ${esc(sw.error)}</div>` : "")
+      + sw.warnings.map(w => `<div class="hot">⚠ ${esc(w)}</div>`).join("");
+    $("gpus").innerHTML = st.gpus.map(g => g.error ? `<div class="gpu">${esc(g.error)}</div>` : `
+      <div class="gpu"><div><b>${g.index}</b> ${esc(g.name.replace("NVIDIA ", "").replace("GeForce ", ""))}</div>
+      <div class="bar"><i style="width:${(100*g.mem_used/g.mem_total).toFixed(0)}%"></i></div>
+      <div class="mut"><b>${(g.mem_used/1024).toFixed(1)}</b>/${(g.mem_total/1024).toFixed(0)} GB VRAM · util ${g.util}%</div>
+      <div class="mut">core <span class="${tempCls(g.temp)}">${g.temp ?? "?"}°C</span>${g.junction_temp != null ? ` · hotspot <span class="${tempCls(g.junction_temp, 90, 100)}">${g.junction_temp}°C</span>` : ""}${g.mem_temp != null ? ` · VRAM <span class="${tempCls(g.mem_temp, 90, 100)}">${g.mem_temp}°C</span>` : ""}
+        · fan ${g.fan ?? "?"}% · ${g.power != null ? Math.round(g.power) : "?"}/${g.power_limit != null ? Math.round(g.power_limit) : "?"} W</div>
+      ${g.thermal_throttle ? `<div class="crit">thermal throttling</div>` : g.power_cap ? `<div class="hot">power capped</div>` : ""}
+      ${paused[g.index] ? `<div class="hot"><b>Paused, no new leases:</b> ${esc(paused[g.index])}</div>` : ""}
+      ${(modDev[g.index]||[]).map(m => `<div><b>${esc(m.model)}</b> <span class="mut">${esc(m.state)} · ${use(m)}${m.state === "starting" && lt[m.model] ? ` · usually ~${Math.round(lt[m.model].typical_s)} s` : ""}</span></div>`).join("")}
+      <div>${(svcDev[g.index]||[]).map(s => `<span class="tag mut">${esc(s)}</span>`).join("")}
+           ${(byDev[g.index]||[]).map(s => `<span class="tag granted">${esc(s)}</span>`).join("")}</div></div>`).join("");
+    const h = st.host;
+    if (h) $("gpus").innerHTML += `<div class="gpu"><div><b>Host</b></div>
+      <div class="bar"><i style="width:${(100*(1-h.ram_avail_gb/h.ram_total_gb)).toFixed(0)}%"></i></div>
+      <div class="mut"><b>${(h.ram_total_gb-h.ram_avail_gb).toFixed(0)}</b>/${h.ram_total_gb.toFixed(0)} GB RAM${h.swap_used_gb > 0.5 ? ` · swap ${h.swap_used_gb.toFixed(1)} GB` : ""}</div>
+      <div class="mut">load <span class="${h.load[0] > h.threads ? "hot" : ""}">${h.load.map(x => x.toFixed(1)).join(" ")}</span> / ${h.threads} threads</div>
+      </div>`;
+    if (now - jobs.pastAt > 15 || st.leases.length !== jobs.active.length) {
+      jobs.past = await (await fetch(`/history?limit=${PAST}`)).json(); jobs.pastAt = now;
+    }
+    jobs.active = st.leases; jobs.now = now;
+    showJobs();
+    const lm = Object.entries(lt).sort((a, b) => a[0] < b[0] ? -1 : 1), sec = v => v == null ? "–" : Math.round(v) + " s";
+    $("loads").innerHTML = lm.length ? `<table><tr><th>Model</th><th>Typical</th><th>Slowest</th><th>Latest</th><th>Based on</th></tr>` + lm.map(([m, t]) =>
+      `<tr><td>${esc(m)}</td><td class="num">${sec(t.typical_s)}</td><td class="num">${sec(t.slowest_s)}</td><td class="num">${t.last_at ? `${sec(t.last_s)} at ${hm(t.last_at)}` : "–"}</td><td>${t.n ? `latest ${t.n} load${t.n > 1 ? "s" : ""}` : "entered by hand"}</td></tr>`).join("") + `</table>`
+      : `<div class="mut">None measured yet</div>`;
+    const cl = await (await fetch(`/usage/cloud?since=${now - 30*86400}`)).json();
+    $("cloud").innerHTML = cl.length ? `<table><tr><th>Project</th><th>Provider</th><th>Cost</th><th>Entries</th></tr>` +
+      cl.map(r => `<tr><td>${esc(r.project)}</td><td>${esc(r.provider)}</td><td class="num">${(r.cost||0).toFixed(2)} ${esc(r.currency)}</td><td class="num">${r.n}</td></tr>`).join("") + `</table>`
+      : `<div class="mut">Nothing logged yet (<code>gq cloud log --provider … --cost …</code>)</div>`;
+    $("upd").textContent = new Date().toLocaleTimeString();
+  } catch (e) { $("upd").textContent = "broker unreachable: " + e; }
+}
+
+// ---- usage history
+const RANGES = {"1h":[3600,60], "6h":[21600,60], "24h":[86400,300], "7d":[604800,1800], "30d":[2592000,7200]};
+const RES = [], NAMES = {cpu: "CPU", ram: "RAM"};     // GPUs are added from /state
+const hottest = r => { const t = [r.temp_max, r.hotspot_max, r.vram_temp_max].filter(x => x != null); return t.length ? Math.max(...t) : null; };
+const MEASURES = {
+  util: [r => r.util_avg, "%"], full: [r => r.full_pct, "%"],
+  mem: [r => r.mem_avg_gb == null ? null : 100 * r.mem_avg_gb / r.mem_total_gb, "%"], temp: [hottest, " °C"]};
+const when = (t, long) => new Date(t*1000).toLocaleString([], long ? {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"} : {hour:"2-digit", minute:"2-digit"});
+
+function chart(box, res, rows, t0, t1, step, [val, unit]) {
+  const W = box.clientWidth - 26, H = 110, L = 28, B = 92, T = 6, max = unit === "%" ? 100 : 120;
+  const x = t => L + (t - t0) / (t1 - t0) * (W - L - 4), y = v => B - Math.min(v, max) / max * (B - T);
+  const pts = rows.map(r => ({r, t: r.t + step/2, v: val(r)})).filter(p => p.v != null);
+  const title = document.createElement("div");
+  title.innerHTML = `<b>${esc(NAMES[res] || res)}</b>`;
+  box.replaceChildren(title);
+  if (!pts.length) { title.innerHTML += `<div class="mut">${rows.length ? "Not measured" : "No data in this range"}</div>`; return; }
+  const runs = [];                       // a gap in the log breaks the line
+  pts.forEach((p, i) => { if (!i || p.t - pts[i-1].t > step * 1.5) runs.push([]); runs.at(-1).push(p); });
+  let s = "";
+  for (const v of [0, max/2, max]) s += `<line x1="${L}" x2="${W-4}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${L-5}" y="${y(v)+4}" text-anchor="end">${v}</text>`;
+  const long = t1 - t0 > 86400;
+  s += `<text x="${L}" y="${H-3}">${when(t0, long)}</text><text x="${W-4}" y="${H-3}" text-anchor="end">now</text>`;
+  for (const run of runs) {
+    const a = run.length > 1 ? run.map(p => [x(p.t), y(p.v)]) : [[x(run[0].t)-1, y(run[0].v)], [x(run[0].t)+1, y(run[0].v)]];
+    const d = a.map(p => p.map(n => n.toFixed(1)).join(",")).join("L");
+    s += `<path d="M${a[0][0].toFixed(1)},${B}L${d}L${a.at(-1)[0].toFixed(1)},${B}Z" fill="var(--acc)" opacity=".1"/>
+          <path d="M${d}" fill="none" stroke="var(--acc)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+  }
+  s += `<line class="x" y1="${T}" y2="${B}" stroke="var(--mut)" visibility="hidden"/>`;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("tabindex", "0"); svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `${NAMES[res] || res} history, values in the table below`);
+  svg.innerHTML = s;
+  const tip = document.createElement("div"); tip.className = "tip"; tip.hidden = true;
+  box.append(svg, tip);
+  let cur = pts.length - 1;
+  const show = i => {
+    cur = Math.max(0, Math.min(pts.length - 1, i));
+    const p = pts[cur], r = p.r, px = x(p.t), ln = svg.querySelector(".x");
+    ln.setAttribute("x1", px); ln.setAttribute("x2", px); ln.setAttribute("visibility", "visible");
+    tip.textContent = `${p.v.toFixed(0)}${unit}  ${when(r.t, true)}\npeak usage ${r.util_max.toFixed(0)}% · full load ${r.full_pct.toFixed(0)}%`
+      + (r.mem_max_gb != null ? `\npeak memory ${r.mem_max_gb.toFixed(1)} GB` : "");
+    tip.hidden = false;
+    tip.style.left = Math.max(4, Math.min(px + 20, box.clientWidth - tip.offsetWidth - 4)) + "px";
+  };
+  const hide = () => { tip.hidden = true; svg.querySelector(".x").setAttribute("visibility", "hidden"); };
+  svg.onpointermove = e => { const b = svg.getBoundingClientRect(), mx = (e.clientX - b.left) / b.width * W;
+    let best = 0; pts.forEach((p, i) => { if (Math.abs(x(p.t)-mx) < Math.abs(x(pts[best].t)-mx)) best = i; }); show(best); };
+  svg.onpointerleave = svg.onblur = hide; svg.onfocus = () => show(cur);
+  svg.onkeydown = e => { const k = {ArrowLeft:-1, ArrowRight:1}[e.key]; if (k) { e.preventDefault(); show(cur + k); } };
+}
+
+async function showAdvice() {
+  try {
+    const r = await (await fetch("/advice")).json(), of = (u, c, unit) => u == null ? "–" : `${u.toFixed(1)} of ${c ? c.toFixed(0) : "0"}${unit}`;
+    $("adv").innerHTML = r.length ? `<table><tr><th>Project and job</th><th>Runs</th><th>Last claim</th><th>GPU memory, peak</th><th>Card load</th><th>CPU threads, peak</th><th>Time used of estimate</th><th>Suggestion</th></tr>`
+      + r.map(x => `<tr><td>${esc(x.repo)}<div class="mut">${esc(x.job)}</div></td><td class="num">${x.runs}</td><td>${esc(x.claims)}</td><td class="num">${of(x.gpu_gb, x.gb_claim, " GB")}</td>
+        <td class="num">${x.gpu_util == null ? "–" : x.gpu_util.toFixed(0) + "%"}</td><td class="num">${of(x.cpu_peak, x.cpu_claim, "")}</td><td class="num">${(100*x.est_used).toFixed(0)}%</td><td>${esc(x.advice) || `<span class="mut">${x.runs < 3 ? "needs 3 successful runs" : "–"}</span>`}</td></tr>`).join("") + `</table>`
+      : `<div class="mut">No measured jobs yet. <code>gq run</code> measures every job that takes 20 s or longer.</div>`;
+  } catch (e) { $("adv").textContent = "Unavailable: " + e.message; }
+}
+showAdvice(); setInterval(showAdvice, 60000);
+
+let usageReq = 0;
+async function usage() {
+  const req = ++usageReq, range = $("range").value, [len, step] = RANGES[range], m = MEASURES[$("measure").value];
+  $("csv").href = `/usage?last=${range}&step=1m&format=csv`;
+  if (window.GQ_STATIC) $("csv").hidden = true;
+  $("charts").style.opacity = .5;
+  try {
+    const t1 = Date.now()/1000, t0 = t1 - len;
+    const get = async u => { const r = await fetch(u); if (!r.ok) throw Error((await r.json()).error); return r.json(); };
+    const [rows, sum] = await Promise.all([get(`/usage?last=${range}&step=${step}s`), get(`/usage/summary?last=${range}`)]);
+    if (req !== usageReq) return;        // a newer selection is loading
+    const gpuIds = sum.map(r => r.resource).filter(r => /^gpu\d+$/.test(r)).sort((a, b) => a.slice(3) - b.slice(3));
+    const ids = [...new Set([...RES, ...gpuIds, "cpu", "ram"])].filter(id => id === "cpu" || id === "ram" || sum.some(r => r.resource === id));
+    $("charts").replaceChildren(...ids.map(() => Object.assign(document.createElement("div"), {className: "ch"})));
+    ids.forEach((id, i) => chart($("charts").children[i], id, rows.filter(r => r.resource === id), t0, t1, step, m));
+    const by = Object.fromEntries(sum.map(r => [r.resource, r])), c = v => v == null ? "–" : v.toFixed(0);
+    $("usum").innerHTML = sum.length ? `<table><tr><th>Resource</th><th>Average usage</th><th>Time at full load (≥95%)</th><th>Peak memory</th><th>Peak core / hotspot / VRAM °C</th><th>Average power</th><th>Logged</th></tr>`
+      + ids.filter(id => by[id]).map(id => { const r = by[id]; return `<tr><td>${esc(NAMES[id] || id)}</td><td class="num">${c(r.util_avg)}%</td><td class="num">${c(r.full_pct)}%</td>
+        <td class="num">${r.mem_max_gb == null ? "–" : `${r.mem_max_gb.toFixed(1)} / ${c(r.mem_total_gb)} GB`}</td><td class="num">${r.temp_max == null ? "–" : `${c(r.temp_max)} / ${c(r.hotspot_max)} / ${c(r.vram_temp_max)}`}</td>
+        <td class="num">${r.power_avg_w == null ? "–" : c(r.power_avg_w) + " W"}</td><td class="num">${dur(r.minutes*60)}</td></tr>`; }).join("") + `</table>` : "";
+  } catch (e) { $("usum").textContent = "Usage history unavailable: " + e.message; }
+  if (req === usageReq) $("charts").style.opacity = 1;
+}
+$("range").onchange = $("measure").onchange = usage;
+usage(); setInterval(() => { if (!document.querySelector(".tip:not([hidden])")) usage(); }, 60000);
+let rz; addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(usage, 200); });
+tick(); setInterval(tick, 5000);
+</script>
+</body>
+</html>

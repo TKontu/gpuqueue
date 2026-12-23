@@ -1,0 +1,81 @@
+# Test fixture: the shape of a 5-GPU box (2 big, 3 small cards). Names are invented.
+# Claims refer to these names. Edit and restart the broker to change.
+
+[pools."gpu.3090"]
+kind = "device"
+devices = [0, 1]          # nvidia-smi indices
+vram_gb = 24
+
+[pools."gpu.a2000"]
+kind = "device"
+devices = [2, 3, 4]      
+vram_gb = 12
+# Paused cards take no new direct GPU leases (services on them still work). Remove the line and restart to resume.
+paused = {"3" = "overheating (90 C core, fan at 100%) until its cooling is fixed"}
+
+[pools.cpu]
+kind = "counted"
+capacity = 20             # threads the VM has (nproc)
+
+[pools.ram]
+kind = "counted"
+capacity = 200            # GB claimable (leave headroom for the OS and services)
+
+# Shared services. A service claim conflicts with an exclusive claim on any device it uses.
+# capacity = concurrent heavy clients. keyed = claims carry a key (llm=<model>); only equal
+# keys can be held at once (two leases can both want the same model loaded).
+
+[services.llm]
+devices = [0, 1]          # llama-swap: whole-box models, and any id not matched below
+keyed = true
+placement = "llamaswap"   # llama-swap chooses the card for plain model names; remove to have gq pick c0./c2.
+# Single-card models: the id prefix names the card. NOTE c2 is nvidia-smi index 0, c0 is index 1.
+key_devices = {"c0." = [1], "c2." = [0]}   
+monitor_devices = {"a4." = [4], "a2." = [2]}   # display only: a4.comfyui, a2.mineru
+
+# Queue priority by main repository (worktrees count as their repository). Everything else is low.
+# Only the owner changes this list. Running jobs are never interrupted.
+[priority]
+high = ["alpha", "beta"]
+medium = ["gamma"]
+aliases = {alpha-review = "alpha"}
+promote_after_h = 4         # a waiting job moves up one level per this many hours 
+
+# Live services: a running service (no agent) where a person waits, e.g. a receipt on a screen. Their leases go
+# before all other levels, but only while within these limits, so development work keeps moving. Beyond the limits
+# they queue like any job of their repository. A live lease needs holder.service set and holder.repo listed here;
+# agents' jobs never get it. Live leases never interrupt running work. Only the owner changes this list.
+[live]
+services = ["kiosk"]
+max_est_min = 15             # estimate at booking at most this; a running lease may extend (shown as late)
+cards = 1                    # GPU cards a listed repository's live leases may hold at once (a share counts as part)
+card_min_per_hour = 30       # GPU card-minutes per listed repository in the last hour
+
+# Model load times are measured (llama-swap starting -> ready). seed: used until there is a measurement.
+# override: always used, for models that report ready before they can do work. Seconds, only measured values.
+[load_times]
+seed = {"c2.inkling-2-mini" = 40}     # 2026-12-13, request to first answer
+override = {"a2.mineru" = 35}         # 2026-12-13, request to first finished one-page parse
+
+[services.comfyui]         
+devices = [0]
+capacity = 1
+excludes = ["llm"]
+
+[services."comfyui.a2000"] 
+devices = [4]
+capacity = 1
+
+[services.tei]            
+devices = [3]
+capacity = 4
+shares_vram = true        # small resident model: can run next to VRAM-share leases
+
+[services.infinity]       
+devices = [3]
+capacity = 4
+shares_vram = true        # small resident model: can run next to VRAM-share leases
+
+[services.mineru]         
+devices = [2]
+capacity = 1

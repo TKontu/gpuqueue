@@ -1,0 +1,59 @@
+# gpuqueue resources: what can be claimed on this machine.
+# Copy to resources.toml and edit. Restart the broker after a change.
+# Claims name these pools and services, e.g.  -c gpu.big:1   -c llm=qwen-32b   -c cpu:8
+
+# ---------------------------------------------------------------- GPUs
+# A device pool: claim a whole card (gpu.big:1, gpu.big#0) or a share of its memory (gpu.big:6GB).
+[pools."gpu.big"]
+kind = "device"
+devices = [0, 1]          # nvidia-smi indices
+vram_gb = 24
+# A paused card takes no new GPU leases (running ones go on). Remove the line and restart to resume.
+# paused = {"1" = "fan replacement"}
+
+# ---------------------------------------------------------------- CPU and RAM
+# Counted pools: claim an amount (cpu:8, ram:32).
+[pools.cpu]
+kind = "counted"
+capacity = 16             # threads you are willing to hand out (nproc, minus headroom)
+
+[pools.ram]
+kind = "counted"
+capacity = 48             # GB; leave headroom for the OS and services
+
+# ---------------------------------------------------------------- shared services
+# A service claim conflicts with an exclusive claim on any card it uses.
+# keyed: claims carry a key (llm=<model>). Several leases may hold the same model at once.
+[services.llm]
+devices = [0, 1]                 # cards the model server can use
+keyed = true
+# placement = "llamaswap"        # let a llama-swap with the booking patch pick the card for plain model names
+# key_devices = {"c0." = [0], "c1." = [1]}   # optional: model ids with a card prefix stay on that card
+
+# A service with room for several clients at once, on one card:
+# [services.embeddings]
+# devices = [1]
+# capacity = 4
+# shares_vram = true             # small resident model: runs next to memory-share leases
+
+# ---------------------------------------------------------------- queue order
+# Repositories (worktrees count as their repository) in a level go first. Everything else is low.
+# Running work is never interrupted.
+[priority]
+high = []                        # e.g. ["thesis-experiments"]
+medium = []
+aliases = {}                     # e.g. {thesis-review = "thesis-experiments"}
+promote_after_h = 4              # a waiting job moves up one level per this many hours
+
+# Running services where a person waits (a web app, a bot): they go before all other work,
+# within these limits per listed repository. A live lease must set holder.service. See docs/SERVICES.md.
+[live]
+services = []                    # e.g. ["pantry-app"]
+max_est_min = 15                 # estimate at booking at most this; a running lease may extend
+cards = 1                        # GPU cards its live leases may hold at once
+card_min_per_hour = 30           # GPU card-minutes in the last hour
+
+# Model load times are measured from llama-swap. seed: used until there is a measurement.
+[load_times]
+seed = {}
+override = {}
