@@ -67,9 +67,9 @@ seconds (at most 120) with it still queued. It also counts as a heartbeat. Call 
 model loads; `GET /leases/<id>` shows the card id in `resolved` once it is known.
 
 Today the pass check only reports (llama-swap logs requests without a booking and still serves them).
-A wrong or ended pass already gets `403`. Known gaps, to be fixed before the check refuses anything:
-MinerU through the edge on `:8008` does not pass the pass on (send no key there for now), and ComfyUI's
-own calls bypass llama-swap (keep the shared key for ComfyUI).
+A wrong or ended pass already gets `403`, on llama-swap, on MinerU and on ComfyUI. Send the pass
+everywhere, MinerU included. Collect your results before you release the lease: after release the pass
+gets `403`.
 
 **4. Stay alive.** `POST /leases/<id>/heartbeat` every 60 s while the lease is queued or running
 (the wait call counts too). Past its estimate, extend: `PATCH /leases/<id>` with `{"extend": "10m"}` or
