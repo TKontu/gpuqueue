@@ -10,7 +10,7 @@ other, and a two-GPU run waits forever behind a stream of small jobs. gpuqueue i
 
 ![The dashboard, running `gq-server --demo`](docs/dashboard.png)
 
-**Live demo:** _link to the static snapshot here_ (made with `gq-export`, no backend behind it)
+**Live demo:** [gpuqueue-demo.tuomovendelin.fi](https://gpuqueue-demo.tuomovendelin.fi/) (a static snapshot made with `gq-export`, no backend behind it)
 
 - Standard library Python only (3.11+), one SQLite file, no daemon on the GPU host required.
 - Advisory: nothing is killed or blocked. Agents follow it because it answers the questions they otherwise
