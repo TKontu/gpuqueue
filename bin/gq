@@ -3,7 +3,9 @@
 
   gq status                                   who holds what, queue, GPUs
   gq run --claim C [--claim C] --est 2h [--note N] [--exact] -- CMD...
-                                              wait for grant, heartbeat, run CMD, release
+                                              wait for grant, heartbeat, run CMD, release; a CMD that
+                                              cannot start (not found, no such script or module) fails
+                                              first, with no lease (--no-preflight skips the check)
   gq lease --claim C --est 40m [--wait]       take a lease, print its id
   gq revise ID (--remaining 30m | --extend 15m | --at EPOCH)
   gq release ID
@@ -26,6 +28,7 @@ import os
 import urllib.parse
 import resource
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -411,10 +414,41 @@ def cmd_lease(a):
     print_loads(l)
 
 
+def preflight(cmd):
+    """(exit code, why) when CMD cannot even start, else None. Checked before queueing, so a typo,
+    a missing script or a wrong interpreter never takes a lease. Runs no project code."""
+    words = list(cmd[1:] if cmd[:1] == ["env"] else cmd)
+    while words and re.fullmatch(r"[A-Za-z_]\w*=.*", words[0]):
+        words = words[1:]
+    if not words:
+        return None
+    exe, rest = words[0], words[1:]
+    if not (os.path.isfile(exe) and os.access(exe, os.X_OK) if "/" in exe else shutil.which(exe)):
+        return 127, f"{exe}: command not found"
+    name = os.path.basename(exe)
+    if name in ("bash", "sh") and rest and not rest[0].startswith("-") and not os.path.isfile(rest[0]):
+        return 2, f"{rest[0]}: no such script"
+    if not re.fullmatch(r"python[\d.]*", name):
+        return None
+    while rest and rest[0].startswith("-") and rest[0] not in ("-m", "-c"):
+        rest = rest[2:] if rest[0] in ("-X", "-W") else rest[1:]
+    if rest[:1] == ["-m"] and len(rest) > 1:
+        top = rest[1].split(".")[0]          # find_spec of a top-level name imports nothing
+        probe = "import importlib.util,sys;sys.exit(importlib.util.find_spec(sys.argv[1]) is None)"
+        if subprocess.run([exe, "-c", probe, top], capture_output=True).returncode:
+            return 2, f"{exe}: no module named {top}"
+    elif rest and rest[0] != "-c" and not os.path.isfile(rest[0]):
+        return 2, f"{rest[0]}: no such file"
+    return None
+
+
 def cmd_run(a):
     if not a.cmd:
         sys.exit("gq run: give a command after --")
     cmd = a.cmd[1:] if a.cmd[0] == "--" else a.cmd
+    if not a.no_preflight and (bad := preflight(cmd)):
+        print(f"gq: preflight: {bad[1]}; no lease taken (--no-preflight skips this check)", file=sys.stderr)
+        sys.exit(bad[0])
     try:
         l = create(a, heartbeat=True)
         secret = l.get("pass")
@@ -586,6 +620,7 @@ def main():
         else:
             p.add_argument("--no-cuda-env", action="store_true")
             p.add_argument("--exact", action="store_true", help="keep claims and estimate as given (no tightening from past runs)")
+            p.add_argument("--no-preflight", action="store_true", help="queue even if CMD looks unable to start")
             p.add_argument("cmd", nargs=argparse.REMAINDER)
         p.set_defaults(f=f)
     p = sp.add_parser("revise")
