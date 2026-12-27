@@ -2,7 +2,7 @@
 """gq: client for the shared compute lease broker. Stdlib only, runs from any project.
 
   gq status                                   who holds what, queue, GPUs
-  gq run --claim C [--claim C] --est 2h [--note N] -- CMD...
+  gq run --claim C [--claim C] --est 2h [--note N] [--exact] -- CMD...
                                               wait for grant, heartbeat, run CMD, release
   gq lease --claim C --est 40m [--wait]       take a lease, print its id
   gq revise ID (--remaining 30m | --extend 15m | --at EPOCH)
@@ -341,8 +341,10 @@ def create(a, heartbeat):
     cmd = getattr(a, "cmd", None)
     if cmd:
         h["job"] = job_name(cmd[1:] if cmd[0] == "--" else cmd)
-    l = call("POST", "/leases", {"holder": h, "claims": a.claim, "est": a.est,
-                                 "priority": a.priority, "heartbeat": heartbeat})
+    l = call("POST", "/leases", {"holder": h, "claims": a.claim, "est": a.est, "priority": a.priority,
+                                 "heartbeat": heartbeat, "tighten": bool(cmd) and not getattr(a, "exact", False)})
+    for t in l.get("tightened") or []:
+        print(f"gq: from this job's past runs: {t}; --exact keeps yours", file=sys.stderr)
     if l["state"] == "queued":
         print_record(l)
         print_hint(l)
@@ -583,6 +585,7 @@ def main():
             p.add_argument("--wait", "-w", action="store_true")
         else:
             p.add_argument("--no-cuda-env", action="store_true")
+            p.add_argument("--exact", action="store_true", help="keep claims and estimate as given (no tightening from past runs)")
             p.add_argument("cmd", nargs=argparse.REMAINDER)
         p.set_defaults(f=f)
     p = sp.add_parser("revise")

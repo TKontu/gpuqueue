@@ -213,9 +213,11 @@ class H(BaseHTTPRequestHandler):
                     raise ClaimError("holder must be an object")
                 if "max_wait" in b:
                     holder = {**holder, "max_wait": b["max_wait"]}
-                l = S.create(holder, b.get("claims") or [], parse_duration(b.get("est", 0)),
-                             b.get("priority", 0), b.get("heartbeat", False))
-                return self._send(201, {**self._lease_view(l["id"]), "pass": l["pass"],
+                claims, est, notes = b.get("claims") or [], parse_duration(b.get("est", 0)), []
+                if b.get("tighten") and est > 0:
+                    claims, est, notes = advice.tighten(S, holder, claims, est, big_busy)
+                l = S.create(holder, claims, est, b.get("priority", 0), b.get("heartbeat", False))
+                return self._send(201, {**self._lease_view(l["id"]), "pass": l["pass"], "tightened": notes,
                                         "estimate_record": S.estimate_record(b.get("holder") or {}, json.loads(l["claims"])),
                                         "hint": S.hint(S.get(l["id"])) if S.get(l["id"])["state"] == "queued" else None})
             lid = parts[1] if len(parts) > 1 else None
@@ -335,6 +337,11 @@ def model_devices(model):
         if model.startswith(prefix):
             return devs
     return STORE.res.svc_devices({"name": "llm", "key": model}) if svc else []
+
+
+def big_busy():
+    """True if llama-swap has a model loaded on a 3090."""
+    return any(SWAP.card_use(d, model_devices)[0] for d in STORE.res.pools.get("gpu.3090", {}).get("devices", []))
 
 
 def advice_repo(name):

@@ -62,6 +62,28 @@ def test_meter():
     p.wait(); stop.set(); r = m.result()
     assert 0.8 < r["cpu_peak"] < 2.6 and r["ram_peak_gb"] > 0.005, r
 
+def test_tighten_after_three_good_runs():
+    s = store(); U = dict(cpu_avg=1.0, cpu_peak=1.2, gpu_gb=4.3)
+    for _ in range(2): ran(s, ["gpu.3090:1", "cpu:8"], **U)
+    assert advice.tighten(s, H, ["gpu.3090:1", "cpu:8"], 3600, lambda: False) == (["gpu.3090:1", "cpu:8"], 3600, [])
+    ran(s, ["gpu.3090:1", "cpu:8"], **U)
+    c, e, notes = advice.tighten(s, H, ["gpu.3090:1", "cpu:8"], 3600, lambda: False)
+    assert c == ["gpu.3090:6GB", "cpu:2"] and 700 < e < 740 and len(notes) == 3, (c, e, notes)
+    assert advice.tighten(s, {"repo": "beta"}, ["gpu.3090:1"], 3600, lambda: False)[2] == []   # no job: unchanged
+
+def test_tighten_routes_small_jobs_off_a_busy_3090():
+    s = store()
+    for _ in range(3): ran(s, ["gpu.3090:1"], util=95, gpu_gb=3.0, cpu_avg=1, cpu_peak=1)
+    assert advice.tighten(s, H, ["gpu.3090:1"], 600, lambda: False)[0] == ["gpu.3090:1"]   # busy card, no model loaded
+    assert advice.tighten(s, H, ["gpu.3090:1"], 600, lambda: True)[0] == ["gpu.a2000:5GB"]
+    s = store()
+    for _ in range(3): ran(s, ["gpu.3090:1"], util=95, gpu_gb=11.0, cpu_avg=1, cpu_peak=1)
+    assert advice.tighten(s, H, ["gpu.3090:1"], 600, lambda: True)[0] == ["gpu.3090:1"]    # needs more than 10 GB
+
+def test_tighten_never_breaks_a_lease():
+    s = store()
+    assert advice.tighten(s, H, ["nonsense:::"], 600, lambda: 1 / 0) == (["nonsense:::"], 600, [])
+
 if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):

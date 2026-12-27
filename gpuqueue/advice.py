@@ -1,4 +1,4 @@
-"""What finished jobs really used, and what to claim next time. Advice only: gq never changes a claim.
+"""What finished jobs really used, and what to claim next time. `gq run` applies it (tighten) unless --exact.
 
 `gq run` measures the process tree it started (CPU, RAM, GPU memory) and reports it when the job ends.
 Jobs are matched by repository and job name (the module or script that ran), never by the full command."""
@@ -13,6 +13,7 @@ MIN_RUNS = 3         # runs of a job before a smaller claim is suggested
 LONG = 600           # s: a run this long shows what the job uses even if it ended with an error
 LOOK = 20            # latest runs considered
 A2000_NOTE = "an A2000 is slower; keep the card your experiment needs"
+GUARD_GB = 10        # a job that never passed this much GPU memory leaves a 3090 to a loaded model
 
 SCHEMA = """create table if not exists job_usage (
   lease text primary key, ts real not null, repo text not null, job text not null, claims text not null,
@@ -153,3 +154,47 @@ def overview(store, repo=None, days=14):
                     "est_used": statistics.median(r["ran_s"] / r["est_s"] for r in rows),
                     "advice": advice(store, k["repo"], k["job"], k["pool"])["text"]})
     return sorted(out, key=lambda r: (not r["advice"], -r["hours"]))
+
+
+def tighten(store, holder, claims, est, big_busy):
+    """(claims, estimate s, notes) for gq run from this job's own runs: the peaks plus a margin, as advice suggests.
+    A job that never used 10 GB goes to an A2000 instead of a 3090 holding a loaded model (a reload costs minutes)."""
+    try:
+        from .core import parse_claim
+        job = holder.get("job")
+        gpu = [p for p in (parse_claim(c, store.res) for c in claims) if p["t"] in ("any", "anyvram", "excl", "vram")]
+        if not job or len(gpu) > 1:
+            return claims, est, []
+        g = gpu[0] if gpu else None
+        pool = (g.get("pool") or store.res.device_pool[g["dev"]]) if g else None
+        good = [r for r in runs(store, store.group_of(holder), job, pool) if r["ok"] or r["ran_s"] >= LONG]
+        if len(good) < MIN_RUNS:
+            return claims, est, []
+        out, notes = list(claims), []
+
+        def swap(old, new, why):
+            out[out.index(old)] = new
+            notes.append(f"{old} -> {new} ({why})")
+        mem = [r["gpu_gb"] for r in good if r["gpu_gb"] is not None]
+        if g and g["t"] in ("any", "anyvram") and g.get("n", 1) == 1 and len(mem) >= MIN_RUNS:
+            need, top = math.ceil(max(mem) * 1.2 + 0.5), max(mem)
+            size = store.res.pools[pool]["vram_gb"]
+            gb = g.get("gb", size)
+            load = [r["gpu_util"] for r in good if r["gpu_util"] is not None]
+            if pool == "gpu.3090" and top < GUARD_GB and need < store.res.pools.get("gpu.a2000", {}).get("vram_gb", 0) and big_busy():
+                swap(g["raw"], f"gpu.a2000:{need}GB", f"peak {top:.1f} GB; a 3090 holds a loaded model")
+            elif need <= gb * 0.6 and (g["t"] == "anyvram" or (load and statistics.mean(load) < 60)):
+                swap(g["raw"], f"{pool}:{need}GB", f"peak {top:.1f} GB")
+        peak = [r["cpu_peak"] for r in good if r["cpu_peak"] is not None]
+        cpu = next((c for c in claims if parse_claim(c, store.res).get("name") == "cpu"), None)
+        if cpu and len(peak) >= MIN_RUNS:
+            have, need = parse_claim(cpu, store.res)["n"], max(2, math.ceil(max(peak) * 1.5))
+            if need <= have * 0.6:
+                swap(cpu, f"cpu:{need}", f"peak {max(peak):.1f} threads")
+        e = estimate(good)
+        if e and e < est * 0.8:
+            notes.append(f"estimate {fmt(est)} -> {fmt(e)} (90th percentile of {len(good)} runs + 20%)")
+            est = e
+        return out, est, notes
+    except Exception:            # advice only: never block a lease
+        return claims, est, []

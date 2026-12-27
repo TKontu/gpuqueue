@@ -79,7 +79,10 @@ booked model is evicted:
 
 **Learn what to claim.** Every `gq run` reports what the job really used, and after three runs of the same
 job suggests a smaller or better claim. `gq advice` lists it per project; the dashboard has the table.
-When a waiting job could start sooner with a smaller claim, `gq` says so. It never changes a claim itself.
+When a waiting job could start sooner with a smaller claim, `gq` says so. After three good runs of the same job,
+`gq run` also tightens the claim and estimate to what the job really used (peak plus a margin), and sends a job
+that never used 10 GB to an A2000 while a 3090 holds a loaded model, so the model is not evicted. It prints each
+change; `--exact` keeps your claim as given.
 
 **Other commands:** `gq status`, `gq claims` (what can be claimed), `gq lease --wait` for long-lived work,
 `gq revise <id> --remaining 20m` (estimates should be honest), `gq release <id>`, `gq usage` (history, CSV),
