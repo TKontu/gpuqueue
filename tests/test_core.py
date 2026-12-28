@@ -434,3 +434,20 @@ def test_mineru_card_is_used_last():
     b = s.create({"repo": "beta"}, ["gpu.a2000:1"], 600)
     devs = [json.loads(s.get(l["id"])["granted_claims"])[0]["dev"] for l in (a, b)]
     assert devs == [4, 2], devs        # GPU 3 is paused; GPU 2 (MinerU's) only when 4 is taken
+
+
+def test_mineru_takes_any_free_card():
+    import json
+    s = store({"3": "hot"})
+    s.placed = None
+    hog = s.create({"repo": "alpha"}, ["gpu.a2000#2:3GB"], 600)        # a job holds memory on GPU 2
+    m = s.create({"repo": "beta"}, ["mineru"], 600)
+    c = json.loads(s.get(m["id"])["granted_claims"])[0]
+    assert s.get(m["id"])["state"] == "granted" and c["key"] == "a4.mineru", c
+    q1 = s.create({"repo": "gamma"}, ["mineru"], 600)
+    q2 = s.create({"repo": "gamma"}, ["comfyui.a2000"], 600)
+    assert q1["state"] == "queued" and q2["state"] == "queued"     # one copy at a time; no ComfyUI beside MinerU on GPU 4
+    for l in (q1, q2, hog, m):
+        s.end(l["id"])
+    m2 = s.create({"repo": "beta"}, ["mineru"], 600)
+    assert json.loads(s.get(m2["id"])["granted_claims"])[0]["key"] == "a2.mineru"    # GPU 2 first when free

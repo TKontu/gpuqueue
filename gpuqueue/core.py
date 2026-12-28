@@ -59,7 +59,8 @@ class Resources:
     @functools.cached_property
     def keep_free(self) -> set[int]:
         """Cards of services marked keep_free (e.g. MinerU loading on request): other jobs get them last."""
-        return {d for s in self.services.values() if s.get("keep_free") for d in s.get("devices", [])}
+        return {d for s in self.services.values() if s.get("keep_free")
+                for d in (s["keep_free"] if isinstance(s["keep_free"], list) else s.get("devices", []))}
 
     def usable(self, pool: str) -> list[int]:
         """Devices of a pool that take new direct leases (paused cards left out)."""
@@ -125,7 +126,14 @@ def parse_claim(s: str, res: Resources) -> dict:
             return {"t": "svc", "name": name, "key": key, "n": 1, "raw": s, **({"options": opts} if opts else {})}
         if key or dev:
             raise ClaimError(f"{name}: unexpected key/device")
-        return {"t": "svc", "name": name, "n": int(float(amt or 1)), "raw": s}
+        c = {"t": "svc", "name": name, "n": int(float(amt or 1)), "raw": s}
+        if svc.get("variants"):           # one copy per card, e.g. a2.mineru / a4.mineru: any free card will do
+            opts = [v for v in svc["variants"]
+                    if all(d in res.usable(res.device_pool[d]) for d in res.svc_devices({"name": name, "key": v}))]
+            if not opts:
+                raise ClaimError(f"every card that can run {name} is paused")
+            c.update(key=name, options=opts)
+        return c
     if name not in res.pools:
         raise ClaimError(f"unknown resource {name!r} (have: {', '.join([*res.pools, *res.services])})")
     pool = res.pools[name]
