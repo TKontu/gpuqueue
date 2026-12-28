@@ -107,6 +107,9 @@ def repo_name(cwd=None, pid=None):
     return repo_of(cwd or os.getcwd()) or (repo_of(up) if up else None)
 
 
+SUBCOMMANDS = {"cargo", "go", "npm", "pnpm", "yarn", "make", "just", "docker"}
+
+
 def job_name(cmd):
     """The module or script a command runs, to compare runs of the same job. Never the arguments."""
     words = [w for part in cmd for w in (part.split() if " " in part else [part])]
@@ -118,9 +121,12 @@ def job_name(cmd):
         if re.fullmatch(r"[\w./+-]+\.(py|sh|js|ts|jl|R)", w):
             return os.path.basename(w)[:80]
     skip = {"env", "bash", "sh", "timeout", "nice", "ionice", "taskset", "exec", "time", "uv", "run", "python", "python3", "stdbuf"}
-    for w in cmd:
+    for i, w in enumerate(cmd):
         b = os.path.basename(w)
         if re.fullmatch(r"[A-Za-z][\w.+-]*", b) and b not in skip and "=" not in w and not w.startswith("-"):
+            if b in SUBCOMMANDS:             # cargo test and cargo run are different jobs
+                sub = next((s for s in cmd[i + 1:] if not s.startswith(("-", "+"))), "")
+                b += f" {sub}" if re.fullmatch(r"[\w.:-]+", sub) else ""
             return b[:80]
     return "shell"
 

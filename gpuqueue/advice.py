@@ -163,7 +163,7 @@ def tighten(store, holder, claims, est, big_busy):
         from .core import parse_claim
         job = holder.get("job")
         gpu = [p for p in (parse_claim(c, store.res) for c in claims) if p["t"] in ("any", "anyvram", "excl", "vram")]
-        if not job or len(gpu) > 1:
+        if not job or job == "shell" or len(gpu) > 1:     # "shell": unrelated one-liners share that name
             return claims, est, []
         g = gpu[0] if gpu else None
         pool = (g.get("pool") or store.res.device_pool[g["dev"]]) if g else None
