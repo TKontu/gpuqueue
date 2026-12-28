@@ -53,7 +53,7 @@ def test_job_name():
     assert n(["env", "A=1", "bash", "-c", 'echo "x $GQ" >&2; exec "$@"', "_", "/v/bin/python", "-m", "exp.move", "MV-50", "fit"]) == "exp.move"
     assert n(["env", "PYTHONPATH=.", "/v/bin/python", "/w/extra_seeds.py", "36014"]) == "extra_seeds.py"
     assert n(["bash", "-c", "cd x && python -m pytest -q --token=SECRET"]) == "pytest"
-    assert n(["cargo", "test"]) == "cargo" and n(["true"]) == "true"
+    assert n(["cargo", "test"]) == "cargo test" and n(["true"]) == "true"
 
 def test_meter():
     import subprocess, threading
@@ -83,6 +83,16 @@ def test_tighten_routes_small_jobs_off_a_busy_3090():
 def test_tighten_never_breaks_a_lease():
     s = store()
     assert advice.tighten(s, H, ["nonsense:::"], 600, lambda: 1 / 0) == (["nonsense:::"], 600, [])
+
+def test_job_names_tell_subcommands_apart_and_shell_is_never_tightened():
+    n = gq.job_name
+    assert n(["cargo", "test", "--release"]) == "cargo test" and n(["cargo", "+nightly", "run"]) == "cargo run"
+    assert n(["make", "-j8", "all"]) == "make all"
+    s = store(); h = {"repo": "beta", "job": "shell"}
+    for _ in range(3):
+        l = s.create(h, ["cpu:8"], 3600); s.db.execute("update leases set granted_at=granted_at-600 where id=?", (l["id"],))
+        advice.record(s, s.get(l["id"]), {"job": "shell", "ok": True, "cpu_avg": 1, "cpu_peak": 1}, None); s.end(l["id"])
+    assert advice.tighten(s, h, ["cpu:8"], 3600, lambda: False) == (["cpu:8"], 3600, [])
 
 if __name__ == "__main__":
     for k, f in list(globals().items()):
