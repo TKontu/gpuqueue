@@ -11,7 +11,7 @@
   gq release ID
   gq model ID                                  the llama-swap model id(s) to use for a lease
   gq show ID | gq history | gq claims
-  gq usage [--last 24h] [--csv [--step 5m]]     historical usage of GPUs, CPU, RAM
+  gq usage [--last 24h] [--csv [--step 5m]]     historical usage of GPUs, CPU, RAM and I/O waits
   gq revise ID -c CLAIM...                     change claims: queued keeps its place, running may only shrink
   gq advice [--all]                            what your jobs really used, and what to claim next time
   gq cloud log --provider P --cost 1.23 [--units N --unit tokens --sku S --note N]
@@ -621,9 +621,13 @@ def cmd_usage(a):
     rows = call("GET", f"/usage/summary?last={a.last}")
     print(f"Usage, last {a.last} (full = share of logged time at 95% or more):")
     for r in rows:
+        if r["resource"].startswith("nfs."):    # not a percentage: ms per call or calls per second
+            unit = " ms per call" if r["resource"].endswith(".ms") else " calls/s"
+            print(f"  {r['resource']:<14} avg {r['util_avg']:6.1f}{unit}  peak {r['util_max']:.1f}  ({fmt_dur(r['minutes'] * 60)} logged)")
+            continue
         mem = f"  peak mem {r['mem_max_gb']:.1f}/{r['mem_total_gb']:.0f} GB" if r["mem_max_gb"] is not None else ""
         temps = [f"{k} {r[c]:.0f}" for k, c in (("core", "temp_max"), ("hotspot", "hotspot_max"), ("VRAM", "vram_temp_max")) if r[c] is not None]
-        print(f"  {r['resource']:<5} avg {r['util_avg']:3.0f}%  full {r['full_pct']:3.0f}%{mem}"
+        print(f"  {r['resource']:<14} avg {r['util_avg']:3.0f}%  full {r['full_pct']:3.0f}%{mem}"
               + (f"  peak °C: {', '.join(temps)}" if temps else "") + f"  ({fmt_dur(r['minutes'] * 60)} logged)")
 
 
@@ -670,7 +674,7 @@ def main():
     p = sp.add_parser("history")
     p.add_argument("--limit", type=int, default=30)
     p.set_defaults(f=cmd_history)
-    p = sp.add_parser("usage", help="historical GPU/CPU/RAM usage")
+    p = sp.add_parser("usage", help="historical GPU/CPU/RAM usage and I/O waits")
     p.add_argument("--last", default="24h", help="30m, 24h, 7d")
     p.add_argument("--csv", action="store_true")
     p.add_argument("--step", default="1m", help="CSV interval, 1m or more")
