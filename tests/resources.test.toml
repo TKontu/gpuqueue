@@ -77,5 +77,6 @@ capacity = 4
 shares_vram = true        # small resident model: can run next to VRAM-share leases
 
 [services.mineru]         
+keep_free = true          # other jobs get this card last: MinerU fills it when it loads
 devices = [2]
 capacity = 1

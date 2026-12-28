@@ -302,7 +302,7 @@ def test_any_vram_share():
     assert [x["state"] for x in l] == ["granted"] * 4 + ["queued"]
     import json
     assert sorted(json.loads(x["granted_claims"])[0]["dev"] for x in l[:4]) == [2, 2, 4, 4]
-    assert json.loads(l[0]["granted_claims"])[0]["dev"] != json.loads(l[1]["granted_claims"])[0]["dev"]
+    assert [json.loads(x["granted_claims"])[0]["dev"] for x in l[:2]] == [4, 4]   # MinerU's card 2 only once 4 is full
 
 def test_estimate_record():
     s = store()
@@ -425,3 +425,12 @@ def test_reclaim():
 
 if __name__ == "__main__" and "test_reclaim" not in globals().get("_ran", ()):
     test_reclaim(); print("ok test_reclaim")
+
+
+def test_mineru_card_is_used_last():
+    import json
+    s = store({"3": "hot"})
+    a = s.create({"repo": "alpha"}, ["gpu.a2000:3GB"], 600)
+    b = s.create({"repo": "beta"}, ["gpu.a2000:1"], 600)
+    devs = [json.loads(s.get(l["id"])["granted_claims"])[0]["dev"] for l in (a, b)]
+    assert devs == [4, 2], devs        # GPU 3 is paused; GPU 2 (MinerU's) only when 4 is taken
