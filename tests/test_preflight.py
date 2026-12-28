@@ -28,3 +28,45 @@ def test_run_exits_with_the_preflight_code_and_never_asks_the_broker(monkeypatch
     except SystemExit as e:
         assert e.code == 127
     assert "no lease taken" in capsys.readouterr().err
+
+
+def test_no_false_positives(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    py = sys.executable
+    (tmp_path / "src" / "mypkg").mkdir(parents=True)
+    (tmp_path / "src" / "mypkg" / "__init__.py").write_text("")
+    (tmp_path / "pkgdir").mkdir()
+    (tmp_path / "pkgdir" / "__main__.py").write_text("")
+    (tmp_path / "job.py").write_text("")
+    (tmp_path / "bin").mkdir()
+    tool = tmp_path / "bin" / "mytool"
+    tool.write_text("#!/bin/sh\n"); tool.chmod(0o755)
+    (tmp_path / "bin" / "hello.sh").write_text("echo hi\n")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+    for ok in (["env", "PYTHONPATH=src", py, "-m", "mypkg"], ["env", f"PATH={tmp_path / 'bin'}", "mytool"],
+               ["env", "-u", "FOO", "true"], ["env", "-C", "/tmp", "nothing-xyz"],
+               [py, "-um", "json"], [py, "-mjson"], [py, "-uc", "pass"], [py, "-", "arg1"], [py, "pkgdir"],
+               [py, "/dev/stdin"], [py, "--some-long-opt", "value", "job.py"], [py, "-X", "dev", "job.py"],
+               [py, "--", "job.py"], ["bash", "hello.sh"], ["bash", "/dev/stdin"], ["sh", "/dev/fd/0"]):
+        assert gq.preflight(ok) is None, ok
+    for bad in (["env", "PYTHONPATH=nowhere", py, "-m", "mypkg"], [py, "-um", "nosuchpkg_xyz"],
+                [py, "-X", "dev", "jobb.py"], ["bash", "nosuch-xyz.sh"]):
+        assert gq.preflight(bad) and gq.preflight(bad)[0] == 2, bad
+
+
+def test_probe_timeout_is_not_a_failure(monkeypatch):
+    def slow(*a, **k):
+        raise gq.subprocess.TimeoutExpired(a[0], 10)
+    monkeypatch.setattr(gq.subprocess, "run", slow)
+    assert gq.preflight([sys.executable, "-m", "json"]) is None
+
+
+def test_no_preflight_queues_anyway(monkeypatch):
+    class Leased(Exception):
+        pass
+    monkeypatch.setattr(gq, "create", lambda *a, **k: (_ for _ in ()).throw(Leased()))
+    try:
+        gq.cmd_run(gq.argparse.Namespace(cmd=["--", "no-such-cmd-xyz"], no_preflight=True))
+    except Leased:
+        return
+    raise AssertionError("did not ask the broker")
