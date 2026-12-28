@@ -202,7 +202,7 @@ async function tick() {
 
 // ---- usage history
 const RANGES = {"1h":[3600,60], "6h":[21600,60], "24h":[86400,300], "7d":[604800,1800], "30d":[2592000,7200]};
-const RES = [], NAMES = {cpu: "CPU", ram: "RAM"};     // GPUs are added from /state
+const RES = [], NAMES = {cpu: "CPU", ram: "RAM", iowait: "CPU I/O wait", "io.some": "I/O stall (some tasks)", "io.full": "I/O stall (all tasks)"};     // GPUs are added from /state
 const hottest = r => { const t = [r.temp_max, r.hotspot_max, r.vram_temp_max].filter(x => x != null); return t.length ? Math.max(...t) : null; };
 const MEASURES = {
   util: [r => r.util_avg, "%"], full: [r => r.full_pct, "%"],
@@ -276,7 +276,8 @@ async function usage() {
     const [rows, sum] = await Promise.all([get(`/usage?last=${range}&step=${step}s`), get(`/usage/summary?last=${range}`)]);
     if (req !== usageReq) return;        // a newer selection is loading
     const gpuIds = sum.map(r => r.resource).filter(r => /^gpu\d+$/.test(r)).sort((a, b) => a.slice(3) - b.slice(3));
-    const ids = [...new Set([...RES, ...gpuIds, "cpu", "ram"])].filter(id => id === "cpu" || id === "ram" || sum.some(r => r.resource === id));
+    const ioIds = ["iowait", "io.some", "io.full", ...sum.map(r => r.resource).filter(r => /^disk\./.test(r)).sort()];   // % like the rest; nfs.* rows are ms and calls/s: CLI and CSV only
+    const ids = [...new Set([...RES, ...gpuIds, "cpu", "ram", ...ioIds])].filter(id => id === "cpu" || id === "ram" || sum.some(r => r.resource === id));
     $("charts").replaceChildren(...ids.map(() => Object.assign(document.createElement("div"), {className: "ch"})));
     ids.forEach((id, i) => chart($("charts").children[i], id, rows.filter(r => r.resource === id), t0, t1, step, m));
     const by = Object.fromEntries(sum.map(r => [r.resource, r])), c = v => v == null ? "–" : v.toFixed(0);
