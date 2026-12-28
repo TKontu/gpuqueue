@@ -56,6 +56,11 @@ class Resources:
     def external_placement(self, name: str) -> bool:
         return self.services.get(name, {}).get("placement") == "llamaswap"
 
+    @functools.cached_property
+    def keep_free(self) -> set[int]:
+        """Cards of services marked keep_free (e.g. MinerU loading on request): other jobs get them last."""
+        return {d for s in self.services.values() if s.get("keep_free") for d in s.get("devices", [])}
+
     def usable(self, pool: str) -> list[int]:
         """Devices of a pool that take new direct leases (paused cards left out)."""
         p = self.pools[pool]
@@ -324,6 +329,8 @@ class Timeline:
         for c in claims:
             if not c.get("picked"):
                 continue
+            if c["t"] in ("vram", "excl") and c["dev"] in self.res.keep_free:
+                score += 10      # e.g. MinerU fills that card when it loads: use it last
             if c["t"] == "vram":
                 score += usage.vram.get(c["dev"], 0) / 100        # spread small jobs over the cards
             elif c["t"] == "excl":
