@@ -55,7 +55,7 @@ card_min_per_hour = 30       # GPU card-minutes per listed repository in the las
 # override: always used, for models that report ready before they can do work. Seconds, only measured values.
 [load_times]
 seed = {"c2.inkling-2-mini" = 40}     # 2026-12-13, request to first answer
-override = {"a2.mineru" = 35}         # 2026-12-13, request to first finished one-page parse
+override = {"a2.mineru" = 35, "a4.mineru" = 35}         # 2026-12-13, request to first finished one-page parse
 
 [services.comfyui]         
 devices = [0]
@@ -65,6 +65,7 @@ excludes = ["llm"]
 [services."comfyui.a2000"] 
 devices = [4]
 capacity = 1
+excludes = ["mineru"]     # not while MinerU is loaded on GPU 4 (a render would unload it mid-task)
 
 [services.tei]            
 devices = [3]
@@ -76,7 +77,11 @@ devices = [3]
 capacity = 4
 shares_vram = true        # small resident model: can run next to VRAM-share leases
 
-[services.mineru]         
-keep_free = true          # other jobs get this card last: MinerU fills it when it loads
-devices = [2]
+[services.mineru]         # llama-swap picks a2.mineru (GPU 2) or a4.mineru (GPU 4) when it loads; one copy at a time
+devices = [2, 4]
 capacity = 1
+variants = ["a2.mineru", "a4.mineru"]
+key_devices = {"a2." = [2], "a4." = [4]}
+placement = "llamaswap"
+keep_free = [2]           # other jobs get GPU 2 last: MinerU fills it when it loads; GPU 4 is its fallback
+
